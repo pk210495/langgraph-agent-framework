@@ -1,121 +1,91 @@
-# LangGraph Agentic Framework with Streamlit UI
+# Analyst desk: LangGraph + A2A + Claude Agent SDK
 
-This project implements an agentic framework using LangGraph with a Streamlit frontend UI. The agent has multiple capabilities including code execution, file operations, and Azure Cognitive Search integration.
+[![ci](https://github.com/pk210495/langgraph-agent-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/pk210495/langgraph-agent-framework/actions/workflows/ci.yml)
 
-## Features
+A multi-agent system that answers numeric questions about company annual reports, built to show three agent stacks working together:
 
-- **Code Execution**: Execute Python code and see the results
-- **File Operations**: Read and write files (CSV, Excel, JSON, text)
-- **Azure Cognitive Search**: Create indexes and upload data
-- **Adaptive Error Handling**: The agent can fix errors and adapt its approach
-- **Streamlit UI**: User-friendly interface for interacting with the agent
+- **LangGraph** runs the supervisor: a typed state graph with conditional routing, one bounded revision loop and per-thread checkpointing.
+- **A2A** (Agent2Agent protocol, `a2a-sdk` 1.x) connects the supervisor to a separate **filings agent** that owns the documents. It publishes an agent card and answers JSON lookups over JSON-RPC.
+- **Claude Agent SDK** powers the **quant agent**. Its only tools are four arithmetic functions served as in-process MCP tools; shell and file tools are switched off.
 
-## Project Structure
+The rule that holds it together: **the model plans, but never supplies a number.** Facts come from the filings agent with their source section, arithmetic comes from tool calls, and the answer is written from those values. If a fact is missing or two figures are in different currencies, the desk abstains instead of guessing.
 
-```
-langgraph_agent/
-├── app.py                     # Streamlit application entry point
-├── requirements.txt           # Dependencies
-├── agent/
-│   ├── __init__.py
-│   ├── agent.py               # Main LangGraph agent definition
-│   ├── graph.py               # LangGraph workflow definition
-│   └── state.py               # State management
-├── tools/
-│   ├── __init__.py
-│   ├── code_execution.py      # Code execution & interpreter tools
-│   ├── file_operations.py     # File I/O tools
-│   └── azure_tools.py         # Azure Cognitive Search tools
-└── utils/
-    ├── __init__.py
-    └── openai_client.py       # Azure OpenAI client setup
+## Architecture
+
+```mermaid
+flowchart LR
+  Q[Question] --> P[plan<br/>Claude: typed Plan JSON]
+  P -->|answerable| F[fetch]
+  P -->|not answerable| X[abstain]
+  F <-->|A2A JSON-RPC| FA[(Filings agent<br/>separate process<br/>agent card + BM25 + table facts)]
+  F -->|fact missing| R[revise plan, once] --> F
+  R -->|no better plan| X
+  F -->|units differ| X
+  F --> C[compute]
+  C <-->|Claude Agent SDK<br/>in-process MCP tools| QA[Quant agent]
+  C --> W[write: value + unit + citations]
+  F -->|single fact| W
 ```
 
-## Prerequisites
+| Part | File | Notes |
+|---|---|---|
+| Supervisor graph | [src/desk/graph.py](src/desk/graph.py) | `StateGraph` with plan, fetch, revise, compute, write and abstain nodes; `InMemorySaver` checkpointer |
+| Planner | [src/desk/planner.py](src/desk/planner.py) | Pydantic `Plan` schema; `ClaudePlanner` (Messages API) and `GoldPlanner` (hand-written plans for CI) |
+| Filings agent | [src/desk/filings_agent.py](src/desk/filings_agent.py) | A2A server (agent card at `/.well-known/agent-card.json`) and the client the supervisor uses |
+| Corpus | [src/desk/corpus.py](src/desk/corpus.py) | Section-aware loader, BM25, table cells read with their row, year and unit, prose fallback |
+| Quant agent | [src/desk/quant.py](src/desk/quant.py) | `ClaudeQuantAgent` (Agent SDK, MCP tools, result re-checked against the tool) and `LocalQuantAgent` |
 
-- Python 3.9 or higher
-- Azure OpenAI API access
-- Azure Cognitive Search service (for search-related functionality)
+## Results
 
-## Installation
+Measured on this repo's CI-sized eval: 19 questions over three fictional annual reports (15 answerable, including growth rates, margins, differences and ratios; 4 that must be refused: a cross-currency comparison, a missing year, a missing metric and a forecast). The filings agent ran as a separate process, so every lookup was a real A2A round trip over HTTP. Full table: [evals/RESULTS.md](evals/RESULTS.md).
 
-1. Clone this repository:
-```bash
-git clone https://github.com/pk210495/langgraph-agent-framework.git
-cd langgraph-agent-framework
-```
+| metric | gold plans, local quant |
+|---|---|
+| answer accuracy | 100% (15/15, 5 runs each) |
+| abstention accuracy | 100% (19/19) |
+| answers with a citation | 100% |
+| A2A round trip, p50 / p95 | 2.3 / 2.9 ms on localhost |
+| whole question, p50 / p95 | 4.8 / 5.6 ms |
 
-2. Create a virtual environment:
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-```
+**What this does and does not show.** The plans in this run are hand-written, so the table tests everything after planning: A2A transport, fact lookup, unit checks, the revision loop, arithmetic, abstention and citations. It says nothing about how well Claude plans. That run (`--planner claude --quant claude`) needs an API key and has not been run yet; its numbers will go in the same file when it is.
 
-3. Install the required dependencies:
-```bash
-pip install -r requirements.txt
-```
-
-4. Create a `.env` file with your Azure credentials:
-```
-# Azure OpenAI
-AZURE_OPENAI_API_KEY=your_api_key
-AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
-AZURE_OPENAI_API_VERSION=2023-07-01-preview
-AZURE_OPENAI_MODEL=your-deployment-name
-
-# Azure Cognitive Search
-AZURE_SEARCH_SERVICE=your-search-service-name
-AZURE_SEARCH_KEY=your-search-key
-AZURE_SEARCH_INDEX=default-index-name
-```
-
-## Running the Application
-
-Start the Streamlit app:
+## Quickstart
 
 ```bash
-streamlit run app.py
+pip install -e ".[dev]"
+pytest -q                      # 24 tests, offline
+python evals/run.py --write    # starts the filings agent as its own process and runs the eval set
 ```
 
-The application will be available at `http://localhost:8501`.
+With Claude (`ANTHROPIC_API_KEY` set, and the Claude Code CLI for the Agent SDK):
 
-## Usage
+```bash
+filings-agent --port 9101 &                     # A2A server in its own process
+desk ask "How fast did Aravalli's EBITDA grow in FY2025?" --filings-url http://localhost:9101/
+python evals/run.py --planner claude --quant claude --write
+```
 
-1. Configure your Azure credentials in the sidebar (if not set via environment variables)
-2. Upload files if needed for processing
-3. Enter prompts in the chat interface to instruct the agent
-4. Toggle debug mode to see detailed agent execution information
+Example answer (gold plan, from the eval run):
 
-## Example Prompts
+```text
+15.4% (pct_change of EBITDA FY2024 = 870 INR crore; EBITDA FY2025 = 1,004 INR crore). Sources: aravalli_fy2025 § Financial Highlights
+```
 
-- "Read the CSV file I uploaded and calculate summary statistics"
-- "Create a search index named 'products' with fields 'id', 'name', 'price', and 'description'"
-- "Write a Python function to clean the data in my CSV"
-- "Upload the data from my Excel file to the Azure Search index"
+## Design decisions
 
-## Agent Workflow
+- **Typed plans instead of free-form tool use in the supervisor.** The plan is a Pydantic model, so a bad plan fails validation before any agent is called, and the graph's routing is plain code you can test.
+- **The filings agent is a separate service.** It owns its data and could be run by another team; the supervisor only knows its agent card. Lookups are batched, one A2A round trip per plan.
+- **Units are checked before arithmetic.** Subtracting USD from INR is refused, not computed.
+- **One revision, then abstain.** When a fact is not found, the planner gets one chance to reword the metric. A loop that keeps trying is how agents end up inventing numbers.
+- **The Agent SDK worker is boxed in.** `tools=[]` removes the built-in tools, `allowed_tools` lists only the four MCP tools, and the reported value is recomputed and must match the tool's result.
+- **Offline first.** Every component has a model-free path, so CI covers the whole graph without an API key.
 
-1. The agent starts by creating a plan based on the user's request
-2. It selects and executes appropriate tools based on the plan
-3. It processes the results and decides the next steps
-4. If an error occurs, it attempts to fix it and retry
-5. Finally, it generates a comprehensive response for the user
+## Limitations
 
-## Extending the Framework
+- The corpus is three short synthetic reports. Real filings need PDF and table parsing that this repo does not attempt.
+- Fact extraction is rule-based: table cells and simple prose patterns. A metric worded differently from the report fails the lookup and relies on the planner's revision.
+- One compute step per question; multi-step calculations would need a small program, as in [fin-llm-tune](https://github.com/pk210495/fin-llm-tune).
 
-To add new capabilities:
+The earlier Streamlit + Azure version of this repo is in the git history before December 2026.
 
-1. Create a new tool function in the appropriate file or create a new file in the `tools` directory
-2. Add the tool to the `TOOLS` dictionary in `agent.py`
-3. Update the tool selection prompt to include your new tool
-
-## Troubleshooting
-
-- If you encounter issues with Azure services, verify your credentials in the sidebar
-- Enable debug mode to see detailed execution information
-- Check the Streamlit logs for any errors
-
-## License
-
-MIT
+MIT License.
